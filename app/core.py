@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 
@@ -397,6 +397,56 @@ class WorkerCompressor:
         self._pending_round = -1
         self._pending_candidate: np.ndarray | None = None
         self.applied_ack_round = -1
+        # 轮次事务快照：处理某一轮查询前的训练态，供协调端在整轮失败时
+        # 调用 /v1/control/rollback 把本端恢复到“开跑前”。
+        self._txn_round: int | None = None
+        self._txn_snapshot: dict[str, Any] | None = None
+
+    # -- 轮次事务快照 / 失败回滚 -------------------------------------------
+
+    def snapshot_attempt(self, round_id: int) -> None:
+        """在处理 ``round_id`` 的查询之前快照全部训练态。
+
+        快照只包含影响后续选择/残量递推的状态（残量、ack 水位、上一轮候选
+        缓存与最近观测），不含样本数据、链路标志与单调流量计数。
+        """
+        self._txn_round = int(round_id)
+        self._txn_snapshot = {
+            "residual": self.residual.copy(),
+            "applied_ack_round": int(self.applied_ack_round),
+            "pending_round": int(self._pending_round),
+            "pending_candidate": (
+                None if self._pending_candidate is None else self._pending_candidate.copy()
+            ),
+            "last_candidate": (
+                None if self.last_candidate is None else self.last_candidate.copy()
+            ),
+            "last_loss": self.last_loss,
+            "last_round_id": self.last_round_id,
+        }
+
+    def rollback_attempt(self, round_id: int) -> bool:
+        """把训练态恢复到 ``snapshot_attempt(round_id)`` 之前。
+
+        只有当最近一次快照确实属于 ``round_id`` 时才回滚（失联端在 503 分支
+        不产生快照、或上一轮的旧快照轮号不匹配时返回 ``False`` 且不动状态），
+        从而保证协调端对本轮触及的两端统一发收尾/回滚也不会误伤。
+        """
+        snap = self._txn_snapshot
+        if snap is None or self._txn_round != int(round_id):
+            return False
+        self.residual = snap["residual"].copy()
+        self.applied_ack_round = int(snap["applied_ack_round"])
+        self._pending_round = int(snap["pending_round"])
+        pc = snap["pending_candidate"]
+        self._pending_candidate = None if pc is None else pc.copy()
+        lc = snap["last_candidate"]
+        self.last_candidate = None if lc is None else lc.copy()
+        self.last_loss = snap["last_loss"]
+        self.last_round_id = snap["last_round_id"]
+        self._txn_snapshot = None
+        self._txn_round = None
+        return True
 
     # -- 残量 ack 应用（针对已提交的上一轮，幂等） ---------------------------
 
@@ -433,7 +483,13 @@ class WorkerCompressor:
 
         注意：本方法不修改“当前轮”的残量；残量只在入口处应用上一已提交轮的
         ack。当前轮候选缓存到 ``_pending_candidate``，供下一轮 ack 使用。
+
+        入口先对本次尝试做事务快照：若整轮随后失败，协调端可通过
+        ``rollback_attempt(round_id)`` 把残量/ack 水位/候选缓存恢复到开跑前，
+        保证失败轮对卡片端可观测状态零残留；失败后用同一 round_id 重试时，
+        ack 重放与原规则完全一致。
         """
+        self.snapshot_attempt(int(round_id))
         self._apply_ack(int(ack_round), ack_dims)
         w = np.asarray(weights, dtype=np.float64)
         if w.shape != (self.dims,):

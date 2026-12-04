@@ -170,6 +170,71 @@ def test_byte_budget_story_k4() -> None:
         "full_gradient_report_bytes_both", "cap_recommended")})
 
 
+def test_k1_cap1120_scenario_byte_arithmetic() -> None:
+    """任务专项：K=1 首轮 1118；ack=[1,0] 的下一轮估算恰好 1120；
+    卡1 503 紧凑错误体 32 B 时失败轮实际台账 1123。"""
+    first = round_byte_estimate(1)
+    assert first["sparse_round_bytes_planned"] == 1118          # 2*(530+29)
+    assert first["query_bytes_worker0"] == 530
+    assert first["report_bytes_worker0"] == report_size(1) == 29
+
+    nxt = round_byte_estimate(1, last_ack_counts=[1, 0])
+    assert nxt["query_bytes_worker0"] == query_size(DIMS, 1) == 532
+    assert nxt["query_bytes_worker1"] == query_size(DIMS, 0) == 530
+    assert nxt["sparse_round_bytes_planned"] == 1120            # 532+530+29+29
+    # 两端在线且 cap==估算时，预检边界 planned > cap 为 False（等额可提交）
+    assert nxt["sparse_round_bytes_planned"] <= 1120
+
+    error_body = b'{"error":"link_down","worker":1}'
+    assert len(error_body) == 32
+    failed_actual = (query_size(DIMS, 1) + report_size(1)) + (
+        query_size(DIMS, 0) + len(error_body)
+    )
+    assert failed_actual == 1123                               # 561 + 562
+    # 错误回包比正常 1 条回报帧(29B) 多 3 B，故 1120 + 3 = 1123
+    assert failed_actual - nxt["sparse_round_bytes_planned"] == len(error_body) - report_size(1) == 3
+    print("ok test_k1_cap1120_scenario_byte_arithmetic")
+
+
+def test_txn_snapshot_rollback_restores_pre_attempt_and_replays() -> None:
+    """失败轮回滚：查询处理产生的 ack 残量推进与候选缓存可整体恢复到开跑前，
+    随后同一 round_id 重试得到与首次完全相同的候选/条目（等价于未断链）。"""
+    c0, c1 = _toy_compressors()
+    z = np.zeros(4)
+
+    # 第 0 轮 K=1：c0=[-1,0,0,0] 选中 dim0；协调端 ack=[0]
+    items0, _l, cand0 = c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z)
+    assert items0 == [(0, -1.0)]
+    assert c0._pending_round == 0 and np.allclose(c0._pending_candidate, cand0)
+
+    # 第 1 轮查询（携带 round0 的 ack=[0]）：入口快照后应用 ack，
+    # 残量由全 0 变为 c0 且 dim0 清零 => 全 0（本玩具例恰好为零），
+    # 但 applied_ack_round 推进到 0、pending 换成 round1 候选。
+    w1 = np.array([0.5, 0.0, 0.0, 0.0])
+    items1_first, _, cand1_first = c0.serve_query(
+        round_id=1, ack_round=0, ack_dims=[0], k=1, weights=w1)
+    assert c0.applied_ack_round == 0
+    assert c0._txn_round == 1 and c0._txn_snapshot is not None
+    # 模拟整轮失败：协调端调 rollback(1)
+    assert c0.rollback_attempt(1) is True
+    assert np.allclose(c0.residual, np.zeros(4))
+    assert c0.applied_ack_round == -1
+    assert c0._pending_round == 0
+    assert np.allclose(c0._pending_candidate, cand0)
+    assert c0._txn_snapshot is None and c0._txn_round is None
+    # 重复/错误轮号回滚安全 no-op
+    assert c0.rollback_attempt(1) is False
+    assert c0.rollback_attempt(99) is False
+
+    # 同一 round_id=1 重试：ack 重放后候选与首次尝试逐值一致
+    items1_retry, _, cand1_retry = c0.serve_query(
+        round_id=1, ack_round=0, ack_dims=[0], k=1, weights=w1)
+    assert items1_retry == items1_first
+    assert np.allclose(cand1_retry, cand1_first)
+    assert c0.applied_ack_round == 0
+    print("ok test_txn_snapshot_rollback_restores_pre_attempt_and_replays")
+
+
 def _run_all() -> int:
     tests = [(name, fn) for name, fn in sorted(globals().items())
               if name.startswith("test_") and callable(fn)]

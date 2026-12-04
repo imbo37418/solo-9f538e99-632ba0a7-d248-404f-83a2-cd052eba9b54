@@ -9,6 +9,7 @@
 - ``POST /v1/gradient``            二进制梯度查询：收 GCQ1 帧，回 GCR1 帧
 - ``GET  /v1/state``               残量范数/计数/链路状态（JSON，便于核对）
 - ``POST /v1/control/link``        注入/解除“本端失联” ``{"down": bool}``
+- ``POST /v1/control/rollback``    失败轮收尾：把训练态回滚到指定轮次开跑前
 - ``POST /v1/control/reset``       重置本端训练状态
 - ``POST /v1/debug/candidate``      用给定权重纯计算候选（独立校验用，不改状态）
 
@@ -21,6 +22,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+import numpy as np
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -56,6 +58,10 @@ app = FastAPI(
 
 class LinkIn(BaseModel):
     down: bool = Field(description="true=模拟本端失联（梯度端点返回 503）；false=恢复")
+
+
+class RollbackIn(BaseModel):
+    round: int = Field(..., ge=0, description="要回滚的轮次号（协调端 POST /v1/round 使用的 round_id）")
 
 
 class ResetIn(BaseModel):
@@ -94,6 +100,29 @@ def set_link(body: LinkIn) -> dict[str, Any]:
     compressor.offline = bool(body.down)
     return {"ok": True, "worker_id": WORKER_ID, "link": "down" if body.down else "up",
             "offline": compressor.offline}
+
+
+@app.post("/v1/control/rollback", tags=["故障注入"])
+def rollback_attempt(body: RollbackIn) -> dict[str, Any]:
+    """整轮失败后的收尾补偿：把本端训练态恢复到该轮查询处理之前。
+
+    协调端在 ``POST /v1/round`` 失败分支对本轮触及的卡片统一调用；只有当
+    本端最近一次查询快照属于该 ``round`` 时才真正回滚（例如失联端在 503
+    分支未产生快照，或快照属于更早轮次，则返回 ``restored=false`` 且不动状态）。
+    残量 / ack 水位 / 候选缓存恢复后，失败轮的同 round_id 重试会按原规则
+    重新应用 ack，选择与权重和“未断链”路径一致。流量计数（rx/tx/服务轮数）
+    反映真实线上正文，不在回滚范围内。
+    """
+    restored = compressor.rollback_attempt(body.round)
+    return {
+        "ok": True,
+        "restored": bool(restored),
+        "worker_id": WORKER_ID,
+        "rolled_back_round": body.round,
+        "residual_norm": float(np.linalg.norm(compressor.residual)),
+        "applied_ack_round": compressor.applied_ack_round,
+        "offline": compressor.offline,
+    }
 
 
 @app.post("/v1/control/reset", tags=["控制"])

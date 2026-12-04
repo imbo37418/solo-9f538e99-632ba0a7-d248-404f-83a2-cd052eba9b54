@@ -10,8 +10,19 @@
 
 > 结论先行（本机实测，K=4）：单轮稀疏交换实际正文 **1178 B（首轮）/ 1186 B
 > （稳态）**，而两端完整梯度回报基线为 **1318 B**；推荐上限 **1250 B < 1318 B**
-> 即可完成更新。端到端自测 **206 项断言全部通过**，核心单测 **5/5 通过**；
+> 即可完成更新。端到端自测 **242 项断言全部通过**，核心单测 **7/7 通过**；
 > 连续 12 轮平均损失 **84.73 → 36.99**；失败 → 重试路径逐项验证通过。
+>
+> **专项修复（K=1 / cap=1120 B / 卡1 失联）**：K=1 首轮 **1118 B** 选中
+> `(0,7)`；上限恰设为下一轮估算 **1120 B**（等额在线可提交）；断卡1 后失败轮
+> 台账按实际正文记为 **1123 B**（`532+29+530+32`，含 32 B 失联回包），回包
+> 指出卡 1；修复后失败回包到手时两端残量与开跑前逐向量一致（此前卡0 残量会
+> 因搭车 ack 被提前推进到范数 40.617）；恢复后用原额度重试，选中 `(0,48)`
+> 与权重和未断链路径**逐维相同（最大差 0）**。专项演示脚本
+> `scripts/demo_k1_outage.py` **38/38 通过**；Compose 一键演示：
+> `docker compose --profile demo up --build`（或
+> `docker compose --profile demo run --rm demo`）。修复原理与实测见
+> 第 1 节「专项演练」与 [3.5 节](#35-失败语义事务原子性与故障演练)。
 
 ---
 
@@ -79,6 +90,52 @@ curl -s localhost:8000/v1/state | python -m json.tool
 curl -s -X POST localhost:8000/v1/control/disconnect -H 'Content-Type: application/json' -d '{"worker":1}'
 curl -s -X POST localhost:8000/v1/control/reconnect  -H 'Content-Type: application/json' -d '{"worker":1}'
 ```
+
+### 专项演练：K=1 → cap=1120 → 卡1 失联（1123 B）→ 恢复重试等价
+
+这是本次修复覆盖的精确场景，可完全在 `/docs` 上点出来，也可用一键脚本/Compose profile：
+
+```bash
+# 方式 A：Compose 内运行专项演示容器（自动建栈/等待健康/断言/退出码）
+docker compose --profile demo up --build            # 演示完可用 docker compose down
+# 或复用已启动的栈，只跑演示容器：
+docker compose --profile demo run --rm demo
+
+# 方式 B：栈已按第 1 节启动（宿主端口 8000/8001/8002）
+python scripts/demo_k1_outage.py \
+  --base-url http://localhost:8000 \
+  --worker0-url http://localhost:8001 --worker1-url http://localhost:8002
+
+# 方式 C：无 Docker 时 scripts/run_local.sh 的本地端口（8000/8011/8012）
+python scripts/demo_k1_outage.py
+```
+
+在 `/docs` 的手工等价操作与实测数字（修复后）：
+
+1. `POST /v1/control/reset` 后 `POST /v1/config` 填 `{"k":1,"max_payload_bytes":1250}`，
+   再 `POST /v1/round`：`status=committed`、`bytes_actual=1118`、唯一入选
+   `(worker=0,dim=7,value=13.852857)`；`GET /v1/state` 见 `step=1`、
+   `ack_dims_next_query={"0":[7],"1":[]}`（两端残量此时仍为 0，ack 搭下轮查询）。
+2. `POST /v1/config` 改填 `{"k":1,"max_payload_bytes":1120}`：返回
+   `sparse_round_bytes_planned=1120`（卡0 查询因带 1 个 ack 维为 532 B，
+   卡1 查询 530 B，两条 K=1 回报各 29 B）——**上限恰好等于现有估算，两端在线时照常提交**。
+3. `POST /v1/control/disconnect` body `{"worker":1}`；分别 `GET`
+   `http://localhost:8001/v1/state` 与 `http://localhost:8002/v1/state` 记录
+   开跑前残量（本场景均为零向量）。
+4. `POST /v1/round`：`status="failed"`、`reason="worker_unreachable"`、
+   **`failed_worker=1`（`error.worker` 同为 1）**；台账
+   `messages=[(0,query,532,200),(0,report,29,200),(1,query,530,503),(1,report,32,503)]`，
+   **`bytes_actual=1123`**（32 B 是卡1 失联分支的紧凑 JSON 回包
+   `{"error":"link_down","worker":1}`，与正常 29 B 回报帧相差 3 B）；
+   `cap_check` 记录 `planned=1120≤cap`、`actual=1123>cap`、`overage_bytes=3`。
+5. 失败回包返回后立刻再查两端 `/v1/state`：**两端残量与第 3 步开跑前逐向量一致**
+   （卡0 不再像修复前那样被搭车 ack 提前推进到残量范数 40.6170）；协调端
+   `step=1`、权重仍只有 `w[7]=-0.13852857`。轮次记录的 `rollback` 显示
+   卡0 `restored_workers=[0]`，卡1 因 503 未产生本轮快照而安全 `not_restored=[1]`。
+6. `POST /v1/control/reconnect` `{"worker":1}` 后**不改动上限**直接
+   `POST /v1/round`：`committed`、`bytes_actual=1120`、选中 `(0,48,25.90875144)`、
+   `step=2`；权重与“全程不断链”的同协议参考两轮结果**逐维相同（最大差 0）**；
+   卡0/卡1 残量范数按原规则推进到 40.6170438045 / 3.0902811179。
 
 ---
 
@@ -149,7 +206,18 @@ K=4 一轮 4 个正文的合计：
 `planned > cap` 时直接记 `quota_exceeded` 失败、**一个字节都不发**
 （自测用 cap=100 验证 worker 接收计数保持 0）。执行期每条消息后累加
 `len(请求正文)+len(响应正文)` 写入轮次记录的 `messages[].body_bytes`；
-成功路径还有 `actual > cap` 的防御性检查。因此不存在超额发送。
+**所有实际正文都进台账与 cap 判定**——包括一端失联时 503 的紧凑 JSON
+错误回包（固定 32 B：`{"error":"link_down","worker":i}`），而不仅是合法
+GCR1 回报；轮次记录新增 `cap_check`（`planned/actual/cap/overage` 与
+边界规则 `bytes > cap` 才超额，**等额允许提交**）。成功路径还有
+`actual > cap` 的防御性检查。因此不存在超额发送或漏记：K=1、上一轮 ack
+计数 `[1,0]` 时估算恰为 **1120 B**，cap=1120 两端在线可提交；同一状态下
+卡1 失联的失败轮实际台账为 **1123 B**（错误回包 32 B 比 1 条 K=1 回报帧
+29 B 多 3 B），如实记为 `actual_within_cap=false, overage_bytes=3`，但轮次
+主原因仍是 `worker_unreachable` 并指明失联卡。失败收尾的回滚控制交换
+（`/v1/control/rollback`）正文记入单独的 `control_messages` /
+`bytes_control` / `bytes_total`，不改变梯度净荷 cap 的口径（cap 始终只约束
+GCQ1/GCR1 及错误回包等梯度正文），但同样逐字节留痕。
 
 ### 3.4 全局 Top-K、tie-break 与残量递推
 
@@ -182,33 +250,63 @@ K=4 一轮 4 个正文的合计：
 （只缓存候选，不改残量）；ack 应用是按轮次的绝对值赋值且有
 `applied_ack_round` 去重，失败重试同一轮时 ack 重放幂等，不会双重累积。
 
-### 3.5 失败语义与故障演练
+### 3.5 失败语义、事务原子性与故障演练
 
 - **额度不足**：预检失败，不发消息，`step/w/selected/残量` 均不变
-  （自测断言 worker 接收字节为 0）。
+  （自测断言 worker 接收字节为 0）。预检边界是 `planned > cap`：
+  `planned == cap`（如 K=1 带 `[1,0]` ack 时 1120 == cap 1120）允许提交。
 - **一端失联**：`POST /v1/control/disconnect {"worker":i}` 把该 worker 的
   梯度端点切到 503（进程仍存活，可随时接通）；协调端按卡 0→卡 1 顺序
   交换并如实记录已发生的正文字节（例如卡 0 成功、卡 1 返回 32 B 紧凑错误体），
-  然后整轮失败、不提交。自测覆盖了：
+  然后整轮失败、不提交。轮次响应带 `status="failed"`、`reason="worker_unreachable"`、
+  顶层 `failed_worker` / `failed_workers` 与 `error.worker`，三处都指出失联的卡。
+- **失败轮的卡片态原子性（本次修复的核心）**：查询帧里搭车的是**上一已提交轮**
+  的 ack，旧实现会在健康卡处理本轮查询时立即把该 ack 应用到残量——当失败发生在
+  后交换的另一端时（典型：K=1 首轮选中卡0 维7 → 第二轮先交换卡0（带
+  `ack=[7]`，查询 532 B）成功 → 卡1 503），卡0 的 `/v1/state` 残量已从开跑前
+  的零向量提前变成 `c0^0` 清零维7 后的向量（范数 40.6170），违背“失败轮一切照旧”。
+  修复后：`WorkerCompressor.serve_query` 入口先 `snapshot_attempt(round_id)`
+  深拷贝残量、ack 水位、上一轮候选缓存等训练态；协调端在失败分支**返回失败回包
+  之前**对本轮触及的两端统一调用 worker 新增的
+  `POST /v1/control/rollback {"round":r}`（worker 端按轮号校验快照，轮号不匹配
+  或无快照时安全返回 `restored=false`，例如 503 失联端），把健康卡恢复到开跑前
+  快照。于是失败回包到手时，从两端 `GET /v1/state` 即可查到与开跑前逐向量一致的
+  残量；协调端步号/权重/入选项本就不动。流量计数（`rx/tx/rounds_served`）反映
+  真实线上正文，不回滚；回滚控制交换的正文记入 `control_messages`。
+- **恢复后等价重试**：链路恢复后用**原上限**立即 `POST /v1/round`（round_id 仍是
+  未推进的 `step`，ack 表也未变）。回滚把 ack 水位与候选缓存一并复原，重试查询
+  重放同一 ack，`_apply_ack` 的按轮绝对值赋值 + `applied_ack_round` 去重保证
+  结果与“从未断链”的同一轮完全一致。K=1 专项实测：失败轮 1123 B → 恢复重试
+  1120 B committed，选中 `(0,48,25.9087514383)`、权重与进程内未断链参考两轮
+  结果 `max|Δw|=0`，重试后两端残量范数 40.6170438045 / 3.0902811179 与参考相同。
+- 既有故障自测仍全覆盖：
   - 第 0 轮断 worker1：步号 0、零权重、两端残量范数 0、失联端
     `rx_bytes=0/rounds_served=0`；恢复后重试成功且选择与暴力一致；
   - 训练到第 4 轮后断 worker0（此时残量范数已达 91.77/9.11，且上一轮 ack
-    在途）：失败前后两端残量范数**逐字节相等**，步号 4→4、权重不变；
-    恢复重试后步号 4→5，选择/更新公式/字节账全部核对通过。
+    在途；断的是先交换的卡0，503 发生在 `serve_query` 之前）：失败前后两端残量
+    范数逐字节相等，步号 4→4、权重不变；恢复重试后步号 4→5，选择/更新公式/
+    字节账全部核对通过；
+  - 新增 K=1/cap1120 场景（`scripts/selftest.py` 7c 节与
+    `scripts/demo_k1_outage.py`）专门覆盖“先成功一轮造 ack、再断后交换的卡1、
+    健康卡0 被回滚、恢复重试等价”这一旧实现会暴露的路径。
 - 也可以用进程级方式演练：`docker compose stop worker1`（连接直接失败），
   再 `docker compose start worker1` 后重试。
 
 ### 3.6 可观测接口
 
 - `GET /v1/state`：`step`、64 维 `weights`、`selected_last`（含 rank/worker/dim/value）、
-  最近损失、`total_comm_bytes`、成功/失败轮计数、下一轮将携带的 ack。
-- `GET /v1/rounds?limit=`：每轮完整记录（计划/实际字节、4 条正文台账、
-  入选项、损失、更新范数、失败原因与错误详情、时间戳）。
+  最近损失、`total_comm_bytes`（梯度正文累计）、`total_control_bytes`（回滚等控制
+  正文累计）、成功/失败轮计数、下一轮将携带的 ack。
+- `GET /v1/rounds?limit=`：每轮完整记录（计划/实际字节、4 条梯度正文台账
+  `messages`、`control_messages` 收尾台账、`bytes_control/bytes_total`、
+  `cap_check` 配额判定、`failed_worker/failed_workers`、入选项、损失、更新范数、
+  失败原因与错误详情、回滚结果、时间戳）。
 - `GET /v1/estimate?k=`：任意 K 的精确字节预算与完整梯度基线。
 - `GET /v1/workers`：协调端探测两 worker 的可达性与 offline 标志。
 - worker 侧 `GET /v1/state`：完整残量向量与范数、`rx_bytes/tx_bytes`、
-  服务轮数、`offline`；`POST /v1/debug/candidate` 用给定权重纯计算
-  `g / r / c`（独立校验用，不改状态）。
+  服务轮数、`applied_ack_round`、`offline`；`POST /v1/debug/candidate` 用给定权重
+  纯计算 `g / r / c`（独立校验用，不改状态）；`POST /v1/control/rollback`
+  按轮号把训练态恢复到该轮查询前快照（失败收尾用）。
 
 ---
 
@@ -219,15 +317,38 @@ Starlette 1.10.0 / Uvicorn 0.55.0 / httpx 0.29.0 / Pydantic 2.14.4；
 12 核 / 15 GB。三进程以 `scripts/run_local.sh` 真实启动（与 Compose 相同的
 uvicorn + 同一份 `app/` 代码）。
 
-**单元测试**：`python tests/test_core.py` → `5/5 通过`
-（帧往返与尺寸、tie-break、300 组选择等价、残量递推/清零/幂等、K=4 字节账）。
+**单元测试**：`python tests/test_core.py` → **7/7 通过**
+（帧往返与尺寸、tie-break、300 组选择等价、残量递推/清零/幂等、K=4 字节账、
+**K=1/cap1120/1123 字节算术**、**事务快照回滚与同轮重放等价**）。
 
 **端到端自测**：`python scripts/selftest.py` →
-**`206 通过 / 0 失败`**（日志 `/tmp/selftest_run2.log`，脚本在任意干净
-栈上可重复执行，开头自动 reset）。覆盖：OpenAPI/docs 可达、配置校验 422、
-配额拒绝且零发送、首轮量级比、每轮选择与暴力 Top-K 一致、权重更新公式
-（误差 0）、字节台账三方对账（协调端记录 vs 两端 `rx/tx_bytes`）、
-12 轮连续训练收敛、两类失联故障的原子性与恢复重试。
+**`242 通过 / 0 失败`**（修复后于本机三进程栈复跑；脚本在任意干净栈上可重复
+执行，开头自动 reset；新增 7c 节即 K=1/1120/1123 专项回归，含两端残量开跑前
+逐向量比对与进程内未断链参考逐维权重比对）。覆盖：OpenAPI/docs 可达、配置
+校验 422、配额拒绝且零发送、首轮量级比、每轮选择与暴力 Top-K 一致、权重更新
+公式（误差 0）、字节台账三方对账（协调端记录 vs 两端 `rx/tx_bytes`）、
+12 轮连续训练收敛、两类失联故障的原子性与恢复重试、**K=1 等额上限与
+1123 B 失败台账/残量回滚/恢复等价**。
+
+**专项演示脚本**：`python scripts/demo_k1_outage.py` →
+**`38 通过 / 0 失败`**，输出即第 1 节步骤 1–6 的完整 transcript；
+Compose 下用 `docker compose --profile demo run --rm demo` 运行同一脚本。
+
+**修复后 K=1 专项实测轨迹（本机三进程，Python 3.11.2 + 同版本依赖）**：
+
+| 步骤 | 结果 |
+|---|---|
+| K=1 第 0 轮 | committed，`bytes_actual=1118`，入选 `(0,7,13.8528566884)`，step 0→1 |
+| 配置 cap=1120 | 下一轮估算 `sparse_round_bytes_planned=1120`（q0=532 含 1 ack、q1=530、r=29×2） |
+| 断 worker1 后第 1 轮 | failed/`worker_unreachable`/`failed_worker=1`；台账 `532+29+530+32=1123`；`cap_check.overage=3` |
+| 失败后两端残量 | worker0 范数 0.0（修复前为 40.6170438045）、worker1 0.0，与开跑前逐向量一致；coord step=1、`w[7]=-0.1385285669` 不变 |
+| 回滚台账 | 卡0 `restored=true`（回滚响应残量范数 0），卡1 轮号不匹配 `restored=false` 安全 no-op；控制正文 2×133 B 入 `control_messages` |
+| 恢复后原额度重试 | committed，`bytes_actual=1120`，入选 `(0,48,25.9087514383)`，step 1→2 |
+| 与未断链参考比对 | 选择/取值相同；64 维权重 `max|Δw|=0.00e+00`；重试后残量范数 w0=40.6170438045、w1=3.0902811179，与参考一致 |
+
+同一轮修复未改变 K=4 主路径：复跑 12 轮轨迹与下表完全一致
+（首轮 1178 B、稳态 1186 B、平均损失 84.7305 → 36.9941、梯度范数比 13.89），
+证明事务/记账改动对成功路径零影响。
 
 **K=4 连续 12 轮实测轨迹**（loss 为两端在更新前权重处的平均 MSE）：
 
@@ -270,45 +391,67 @@ K=4、lr=0.02 跑 40 轮损失 84.73→3.38、64 维全覆盖；200 轮 →0.024
 
 ```
 .
-├── docker-compose.yml      # coordinator + worker0 + worker1 + 可选 selftest profile
+├── docker-compose.yml      # coordinator + worker0 + worker1 + 可选 selftest/demo profile
 ├── Dockerfile              # 三服务共用镜像（python:3.11-slim + requirements）
 ├── requirements.txt
 ├── .dockerignore / .gitignore
 ├── app/
-│   ├── core.py             # 数据/梯度/二进制协议/全局Top-K/残量状态机/字节预算
-│   ├── worker.py           # 卡片端 FastAPI 进程（端口 8000，SCT_WORKER_ID 区分）
-│   └── coordinator.py      # 协调端 FastAPI 进程（配置/编排/记账/故障注入/查询）
+│   ├── core.py             # 数据/梯度/二进制协议/全局Top-K/残量状态机/字节预算/事务快照回滚
+│   ├── worker.py           # 卡片端 FastAPI 进程（端口 8000，SCT_WORKER_ID 区分；含 /v1/control/rollback）
+│   └── coordinator.py      # 协调端 FastAPI 进程（配置/编排/记账/故障注入/失败收尾回滚/查询）
 ├── scripts/
 │   ├── run_local.sh        # 本机三进程启动（无 Docker 时的实测路径）
 │   ├── stop_local.sh
-│   └── selftest.py         # 206 项端到端断言（Compose 与本地通用）
+│   ├── selftest.py         # 242 项端到端断言（Compose 与本地通用，含 K=1/1120/1123 专项）
+│   └── demo_k1_outage.py   # K=1/cap=1120/断链1123/恢复等价 38 项专项演示（demo profile 调用）
 └── tests/
-    └── test_core.py        # 5 组核心单元测试（可直接运行或 pytest）
+    └── test_core.py        # 7 组核心单元测试（可直接运行或 pytest）
 ```
 
 ---
 
 ## 6. 待补内容 / 已知边界
 
-1. **本沙箱无 Docker 守护进程**（无 `docker`/`podman`/socket，且非 root），
-   因此未在此环境实际执行 `docker compose build/up`；已完成 Compose YAML
-   解析校验，且三个服务用与容器内完全相同的 uvicorn 命令、同一份 `app/`
-   在本机进程模式下通过全部自测。在装有 Docker 的机器上按第 1 节即可启动；
-   建议首次在目标环境跑 `docker compose --profile test run --rm selftest` 复核。
+1. **本修复沙箱仍无 Docker 守护进程**（容器内无 `docker` CLI、无
+   `/var/run/docker.sock`、非 root 且 CapEff=0，无法自行启动 dockerd），
+   因此未在此环境实际执行 `docker compose up --build`。已完成的等效核验：
+   用独立下载的 Docker Compose v2.32.4 对 `docker-compose.yml`（含
+   `test`/`demo` profile）执行 `config` 解析归一化，4→5 个服务、端口/环境/
+   健康检查/依赖条件/命令全部正确；三个服务以与 Compose 完全相同的
+   uvicorn 命令、同一份 `app/` 代码在本机进程模式（`scripts/run_local.sh`，
+   Python 3.11.2 + NumPy 2.4.6/FastAPI 0.165.1/httpx 0.29.0）真实启动，
+   `tests/test_core.py` 7/7、`scripts/selftest.py` **242/0**、
+   `scripts/demo_k1_outage.py` **38/0**。在装有 Docker 的机器上按第 1 节
+   `docker compose up --build -d` 后，建议先跑
+   `docker compose --profile test run --rm selftest` 与
+   `docker compose --profile demo run --rm demo` 复核（镜像构建未在本沙箱
+   实际执行；Dockerfile 依赖与拷贝结构未改，新增演示脚本会随
+   `COPY scripts /app/scripts` 进入镜像）。
 2. **未接真实 GPU / 真实传感器**：按题意用 NumPy CPU 进程模拟两张卡；
    数据为固定种子的合成标定分片（两端尺度差异是刻意构造的演示属性）。
    落地时 worker 可换成 CUDA 上的 NumPy/CuPy 或 PyTorch，`core.py` 的
    协议与选择/残量逻辑不变，字节账仍按帧正文精确计算。
 3. **残量为进程内存态**：`/v1/control/reset` 与容器重建会清零；
    `docker compose stop/start` 重启单个 worker 后该端残量归零（训练继续、
-   选择仍正确，只是丢失历史压缩累积）。如需崩溃续训，可把残量/候选
-   快照落盘或由协调端托管。
+   选择仍正确，只是丢失历史压缩累积）。失败轮的回滚快照同样是内存态、
+   仅保存“最近一次查询尝试”，由协调端在同一轮失败响应前同步调用；若回滚
+   控制调用本身网络失败，轮次仍按原失败原因记录并在 `control_messages`
+   留错，下一轮同 round_id 重试的 ack 幂等重放仍保证最终一致。如需崩溃
+   续训，可把残量/候选/事务快照落盘或由协调端托管。
 4. **协议为自有二进制帧**：目标是字节确定、记账严格；未做 TLS/鉴权，
    生产部署应放在可信内网或加 mTLS/反向代理。
 5. **超小 cap 的可用性下限**由权重查询体积决定（f64×64=512 B/端）：
-   K=4 下 cap 需 ≥1178（首轮）/1186（稳态）才能提交；`GET /v1/estimate`
-   与 `POST /v1/config` 的返回会给出精确 required bytes，配额不足时系统
-   按设计拒绝本轮而非截断发送。后续可加 f32/差分权重、查询压缩或
-   权重版本号+按需同步来进一步压低基线。
+   K=1 下 cap 需 ≥1118（首轮）/1120（带 `[1,0]` ack 的下一轮）才能提交；
+   K=4 下为 ≥1178（首轮）/1186（稳态）；`GET /v1/estimate` 与
+   `POST /v1/config` 的返回会给出精确 required bytes，配额不足时系统
+   按设计拒绝本轮而非截断发送。注意失败路径上失联错误回包（32 B）会使
+   实际台账比等额估算多 3 B（K=1 场景 1120→1123），`cap_check` 如实标注；
+   cap 是梯度正文口径，回滚等控制面正文单列 `bytes_control`，不计入该 cap。
+   后续可加 f32/差分权重、查询压缩或权重版本号+按需同步来进一步压低基线。
 6. 学习率目前是全局常量（默认 0.02，可经 `SCT_LR` 或 config 的
    `learning_rate` 调整）；未实现学习率调度与多轮评估指标落库。
+7. 本次新增的 `/v1/control/rollback` 是“失败轮卡片态补偿”的最小实现：
+   它依赖协调端在失败分支立即同步调用；当前协调端 asyncio.Lock 串行化 +
+   worker 单事件循环串行处理，保证一轮一快照。若未来把轮次拆成多阶段/
+   并发轮，需要把事务快照改为按 `(round_id, attempt)` 多路保存并加锁，
+   避免快照覆盖。

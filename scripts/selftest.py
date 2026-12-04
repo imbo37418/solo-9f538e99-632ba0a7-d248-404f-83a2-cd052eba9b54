@@ -20,9 +20,14 @@ import math
 import statistics
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:  # 允许 `python scripts/selftest.py` 直接导入 app.core
+    sys.path.insert(0, str(ROOT))
 
 
 class Reporter:
@@ -74,6 +79,57 @@ def brute_topk_pairs(cands: list[list[float]], k: int) -> list[tuple[int, int]]:
 
 def close_vec(a: list[float], b: list[float], tol: float = 1e-9) -> bool:
     return len(a) == len(b) and all(math.isclose(x, y, rel_tol=1e-12, abs_tol=tol) for x, y in zip(a, b))
+
+
+def reference_k1_two_rounds() -> tuple[list[tuple[int, int, float]], list[float]]:
+    """K=1、lr=0.02、两端始终在线时前两轮的进程内参考结果。
+
+    与线上三个进程共用同一份 ``app.core`` 数据/协议/残量状态机，用于核对
+    “断链→回滚→恢复重试”后的入选项与权重是否与未断链路径逐维一致。
+    """
+    import numpy as np
+
+    from app.core import (
+        ACK_NONE,
+        DIMS,
+        WorkerCompressor,
+        decode_query,
+        encode_query,
+        make_shard,
+        make_true_weights,
+        merge_global_topk,
+    )
+
+    true_w = make_true_weights()
+    comps = [WorkerCompressor(i, *make_shard(i, dims=DIMS, true_w=true_w), dims=DIMS)
+             for i in (0, 1)]
+    w = np.zeros(DIMS, dtype=np.float64)
+    last_ack: dict[int, list[int]] = {0: [], 1: []}
+    selections: list[tuple[int, int, float]] = []
+    for rnd in range(2):
+        ack_round = rnd - 1 if rnd > 0 else ACK_NONE
+        reports: dict[int, list[tuple[int, float]]] = {}
+        for i in (0, 1):
+            q = encode_query(
+                round_id=rnd, ack_round=ack_round, k=1, dims=DIMS,
+                weights=w, ack_dims=last_ack[i],
+            )
+            qf = decode_query(q)
+            items, _loss, _cand = comps[i].serve_query(
+                round_id=qf.round_id, ack_round=qf.ack_round,
+                ack_dims=qf.ack_dims, k=1, weights=qf.weights,
+            )
+            reports[i] = items
+        sel = merge_global_topk([(i, reports[i]) for i in (0, 1)], 1)
+        s0 = sel[0]
+        selections.append((s0.worker, s0.dim, float(s0.value)))
+        g_bar = np.zeros(DIMS)
+        for s in sel:
+            g_bar[s.dim] += s.value
+        w = w - 0.02 * (g_bar / 2.0)
+        last_ack = {0: sorted(s.dim for s in sel if s.worker == 0),
+                    1: sorted(s.dim for s in sel if s.worker == 1)}
+    return selections, w.tolist()
 
 
 def main() -> int:
@@ -160,10 +216,13 @@ def main() -> int:
     committed_recs: list[dict[str, Any]] = []
     loss_series: list[float] = []
 
-    def verify_round(rec: dict[str, Any], w_before: list[float], tag: str) -> None:
+    def verify_round(rec: dict[str, Any], w_before: list[float], tag: str,
+                     k_sel: int | None = None, cap_bytes: int | None = None) -> None:
+        kk = int(k if k_sel is None else k_sel)
+        cap_use = int(cap if cap_bytes is None else cap_bytes)
         # 5a) 入选项数量、排序与 tie-break 键
         sel = rec["selected"]
-        rep.check(f"{tag}: 入选项数量=K", len(sel) == k, f"len={len(sel)}")
+        rep.check(f"{tag}: 入选项数量=K", len(sel) == kk, f"len={len(sel)}")
         keys = [(-abs(s["value"]), s["worker"], s["dim"]) for s in sel]
         rep.check(f"{tag}: 全局排序正确(|v|降,进程,维)", keys == sorted(keys),
                   f"order={[(s['worker'], s['dim']) for s in sel]}")
@@ -172,7 +231,7 @@ def main() -> int:
         # 5b) 独立暴力全局 Top-K（直接问两端完整候选），与服务端选择逐一对账
         c0 = httpx.post(f"{wurls[0]}/v1/debug/candidate", json={"weights": w_before}, timeout=5).json()
         c1 = httpx.post(f"{wurls[1]}/v1/debug/candidate", json={"weights": w_before}, timeout=5).json()
-        brute = brute_topk_pairs([c0["candidate"], c1["candidate"]], k)
+        brute = brute_topk_pairs([c0["candidate"], c1["candidate"]], kk)
         got = [(s["worker"], s["dim"]) for s in sel]
         rep.check(f"{tag}: 与 128 坐标暴力 Top-K 完全一致", got == brute,
                   f"service={got} brute={brute}")
@@ -190,8 +249,8 @@ def main() -> int:
         msg_sum = sum(m["body_bytes"] for m in rec["messages"])
         rep.check(f"{tag}: 台账字节和==bytes_actual", msg_sum == rec["bytes_actual"],
                   f"sum={msg_sum} actual={rec['bytes_actual']}")
-        rep.check(f"{tag}: 实际通信 ≤ 配置上限", rec["bytes_actual"] <= cap,
-                  f"actual={rec['bytes_actual']} cap={cap}")
+        rep.check(f"{tag}: 实际通信 ≤ 配置上限", rec["bytes_actual"] <= cap_use,
+                  f"actual={rec['bytes_actual']} cap={cap_use}")
         rep.check(f"{tag}: 实际通信 < 两端完整梯度(1318B 量级)",
                   rec["bytes_actual"] < est["full_gradient_report_bytes_both"],
                   f"actual={rec['bytes_actual']} < full={est['full_gradient_report_bytes_both']}")
@@ -356,6 +415,113 @@ def main() -> int:
               f"{step_mid} -> {st_mid['step']}")
     # 用失败前捕获的同一组权重做独立暴力校验（失败未改权重，重试复用之）
     verify_round(mid_retry, w_mid, "mid-retry")
+
+    # 7c) 任务专项回归：K=1 先成功一轮（1118B，选中 (0,7)）→ 上限设 1120
+    #     （恰等于下一轮 ack=[1,0] 的估算 1120）→ 断卡1 → 失败轮实际
+    #     1123B（532+29+530+32 错误回包）且修复“卡0 残量提前变”的原子性
+    #     缺陷 → 恢复后原额度重试，选择/权重与未断链参考逐维一致。
+    rep.section("专项回归：K=1 / cap=1120 / 卡1 失联 1123B · 台账与残量原子性")
+    for wi, wurl in enumerate(wurls):
+        wspec = httpx.get(f"{wurl}/openapi.json", timeout=5).json()
+        rep.check(f"worker{wi} OpenAPI 含 /v1/control/rollback",
+                  "/v1/control/rollback" in wspec["paths"])
+
+    httpx.post(f"{coord}/v1/control/reset", json={}, timeout=10)
+    httpx.post(f"{coord}/v1/config", json={"k": 1, "max_payload_bytes": 1250}, timeout=5)
+    k1_r0 = httpx.post(f"{coord}/v1/round", timeout=30).json()
+    k1_r0_pairs = [(s["worker"], s["dim"]) for s in k1_r0.get("selected", [])]
+    rep.check("K1 首轮 committed", k1_r0.get("status") == "committed",
+              f"{k1_r0.get('status')}/{k1_r0.get('reason')}")
+    rep.check("K1 首轮实际正文=1118B", k1_r0.get("bytes_actual") == 1118,
+              f"actual={k1_r0.get('bytes_actual')}")
+    rep.check("K1 首轮唯一入选=(0,7)", k1_r0_pairs == [(0, 7)], str(k1_r0_pairs))
+    w_k1_r0 = httpx.get(f"{coord}/v1/state", timeout=5).json()["weights"]
+
+    cfg1120 = httpx.post(f"{coord}/v1/config", json={"k": 1, "max_payload_bytes": 1120}, timeout=5).json()
+    k1_planned = cfg1120["estimate"]["sparse_round_bytes_planned"]
+    rep.check("cap=1120 恰好等于 K1 下一轮现有估算", k1_planned == 1120, f"planned={k1_planned}")
+
+    pre_k1_res = [httpx.get(f"{wurls[i]}/v1/state", timeout=5).json()["residual"] for i in (0, 1)]
+    httpx.post(f"{coord}/v1/control/disconnect", json={"worker": 1}, timeout=5)
+    rep.check("K1 演练前卡1 offline=true",
+              httpx.get(f"{wurls[1]}/v1/state", timeout=5).json()["offline"] is True)
+
+    k1_fail = httpx.post(f"{coord}/v1/round", timeout=30).json()
+    k1_after_state = httpx.get(f"{coord}/v1/state", timeout=5).json()
+    post_k1_res = [httpx.get(f"{wurls[i]}/v1/state", timeout=5).json()["residual"] for i in (0, 1)]
+    k1_msgs = [(m["worker"], m["kind"], m["body_bytes"], m.get("http_status"))
+               for m in k1_fail.get("messages", [])]
+    k1_msg_sum = sum(m["body_bytes"] for m in k1_fail.get("messages", []))
+    print(f"  K1 失联轮台账: {k1_msgs}")
+    print(f"  K1 失败轮 cap_check: {k1_fail.get('cap_check')}")
+    rep.check("K1 失联轮 failed/worker_unreachable",
+              k1_fail.get("status") == "failed" and k1_fail.get("reason") == "worker_unreachable",
+              f"{k1_fail.get('status')}/{k1_fail.get('reason')}")
+    rep.check("K1 回包顶层 failed_worker=1 且 error.worker=1 指出失联卡",
+              k1_fail.get("failed_worker") == 1
+              and k1_fail.get("failed_workers") == [1]
+              and (k1_fail.get("error") or {}).get("worker") == 1,
+              f"failed_worker={k1_fail.get('failed_worker')} error={k1_fail.get('error')}")
+    rep.check("K1 失败轮 bytes_actual=1123（实际正文台账，含 32B 失联回包）",
+              k1_fail.get("bytes_actual") == 1123 and k1_msg_sum == 1123,
+              f"actual={k1_fail.get('bytes_actual')} sum={k1_msg_sum}")
+    rep.check("K1 台账明细恰为 532/29/530/32(503)",
+              k1_msgs == [(0, "query", 532, 200), (0, "report", 29, 200),
+                          (1, "query", 530, 503), (1, "report", 32, 503)],
+              str(k1_msgs))
+    k1_cc = k1_fail.get("cap_check") or {}
+    rep.check("K1 cap_check 把失联回包计入上限: planned=1120≤cap 且 actual=1123>cap(overage=3)",
+              k1_cc.get("planned_bytes") == 1120 and k1_cc.get("planned_within_cap") is True
+              and k1_cc.get("actual_bytes") == 1123 and k1_cc.get("actual_within_cap") is False
+              and k1_cc.get("overage_bytes") == 3, str(k1_cc))
+    rep.check("K1 收尾回滚正文单列并并入全正文合计",
+              k1_fail.get("bytes_total") == 1123 + k1_fail.get("bytes_control", 0)
+              and k1_cc.get("total_bytes_incl_control") == k1_fail.get("bytes_total")
+              and k1_cc.get("total_within_cap") is False,
+              f"control={k1_fail.get('bytes_control')} total={k1_fail.get('bytes_total')}")
+    k1_rb = k1_fail.get("rollback") or {}
+    rep.check("K1 失败收尾回滚了先交换成功的卡0", 0 in (k1_rb.get("restored_workers") or []), str(k1_rb))
+    rep.check("K1 卡1 轮号不匹配的回滚安全 no-op", 1 in (k1_rb.get("not_restored_workers") or []), str(k1_rb))
+    rep.check("K1 失败后步号照旧=1", k1_after_state["step"] == 1, f"step={k1_after_state['step']}")
+    rep.check("K1 失败后权重与首轮后逐维一致", close_vec(k1_after_state["weights"], w_k1_r0))
+    rep.check("K1 失败后 selected_last 仍是 (0,7)",
+              [(s["worker"], s["dim"]) for s in k1_after_state["selected_last"]] == [(0, 7)])
+    rep.check("K1 失败回包到手时两端残量与开跑前逐向量一致（卡0 不再提前变）",
+              close_vec(post_k1_res[0], pre_k1_res[0], tol=1e-12)
+              and close_vec(post_k1_res[1], pre_k1_res[1], tol=1e-12),
+              f"post_norms={[math.sqrt(sum(x * x for x in v)) for v in post_k1_res]} "
+              f"pre_norms={[math.sqrt(sum(x * x for x in v)) for v in pre_k1_res]}")
+
+    recn1 = httpx.post(f"{coord}/v1/control/reconnect", json={"worker": 1}, timeout=5).json()
+    rep.check("K1 卡1 恢复链路", recn1.get("ok") is True and recn1.get("link") == "up")
+    w_k1_retry_before = httpx.get(f"{coord}/v1/state", timeout=5).json()["weights"]
+    k1_retry = httpx.post(f"{coord}/v1/round", timeout=30).json()
+    k1_retry_pairs = [(s["worker"], s["dim"]) for s in k1_retry.get("selected", [])]
+    rep.check("K1 恢复后用原额度 1120 立即重试 committed 且=1120B",
+              k1_retry.get("status") == "committed" and k1_retry.get("bytes_actual") == 1120,
+              f"{k1_retry.get('status')}/{k1_retry.get('reason')} bytes={k1_retry.get('bytes_actual')}")
+    rep.check("K1 重试入选项=(0,48)（与断链场景的参考一致）", k1_retry_pairs == [(0, 48)],
+              str(k1_retry_pairs))
+    st_k1_retry = httpx.get(f"{coord}/v1/state", timeout=5).json()
+    rep.check("K1 重试后步号 1->2", st_k1_retry["step"] == 2, f"step={st_k1_retry['step']}")
+    verify_round(k1_retry, w_k1_retry_before, "k1-1120-retry", k_sel=1, cap_bytes=1120)
+    try:
+        ref_sel_k1, ref_w_k1 = reference_k1_two_rounds()
+        got_k1 = [(s["worker"], s["dim"], float(s["value"])) for s in k1_retry.get("selected", [])]
+        rep.check("K1 重试选择/取值与未断链两轮参考完全一致",
+                  len(got_k1) == 1 and abs(got_k1[0][2] - ref_sel_k1[1][2]) < 1e-9
+                  and got_k1[0][:2] == (ref_sel_k1[1][0], ref_sel_k1[1][1]),
+                  f"got={got_k1} ref={ref_sel_k1[1]}")
+        rep.check("K1 重试后权重与未断链参考逐维一致",
+                  close_vec(st_k1_retry["weights"], ref_w_k1, tol=1e-9),
+                  f"maxdiff={max(abs(a-b) for a,b in zip(st_k1_retry['weights'], ref_w_k1)):.2e}")
+        for wi, expect_norm in ((0, 40.6170438045), (1, 3.0902811179)):
+            ws_k1 = httpx.get(f"{wurls[wi]}/v1/state", timeout=5).json()
+            rep.check(f"K1 卡{wi} 重试后残量按原规则更新（范数≈{expect_norm}）",
+                       abs(ws_k1["residual_norm"] - expect_norm) < 1e-6,
+                       f"norm={ws_k1['residual_norm']:.10f}")
+    except Exception as exc:  # noqa: BLE001
+        rep.check("K1 进程内未断链参考比对可执行", False, f"{type(exc).__name__}: {exc}")
 
     # 8) 汇总
     print(f"\n{'='*78}\n自测结果：{rep.passed} 通过 / {rep.failed} 失败")

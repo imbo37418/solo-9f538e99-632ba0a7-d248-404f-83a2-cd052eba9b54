@@ -90,3 +90,29 @@ services:
         condition: service_healthy
     environment:
       PYTHONUNBUFFERED: "1"
+
+  # K=1 / cap=1120B / 卡1 失联 → 1123B 台账与残量原子性 → 恢复重试等价
+  # 专项演示（与在 /docs 手动 Try it out 同一条调用链）：
+  #   docker compose --profile demo run --rm demo
+  demo:
+    image: sensor-cal-training:latest
+    build: .
+    profiles: ["demo"]
+    command:
+      - python
+      - scripts/demo_k1_outage.py
+      - --base-url
+      - http://coordinator:8000
+      - --worker0-url
+      - http://worker0:8000
+      - --worker1-url
+      - http://worker1:8000
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      worker0:
+        condition: service_healthy
+      worker1:
+        condition: service_healthy
+    environment:
+      PYTHONUNBUFFERED: "1"
